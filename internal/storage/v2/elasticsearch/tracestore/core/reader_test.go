@@ -1889,7 +1889,7 @@ func TestSpanReader_buildFindTraceIDsQuery(t *testing.T) {
 		expectedQuery := esquery.NewBoolQuery().
 			Must(
 				r.reader.buildDurationQuery(time.Second, time.Second*2),
-				r.reader.buildStartTimeQuery(time.Time{}, time.Time{}.Add(time.Second)),
+				r.reader.buildStartTimeSearchQuery(time.Time{}, time.Time{}.Add(time.Second)),
 				r.reader.buildServiceNameQuery("s"),
 				r.reader.buildOperationNameQuery("o"),
 				r.reader.buildTagQuery("hello", "world"),
@@ -1920,7 +1920,7 @@ func TestSpanReader_buildFindTraceIDsQueryWithoutServiceName(t *testing.T) {
 		require.NoError(t, err)
 		expected, err := esquery.NewBoolQuery().
 			Must(
-				r.reader.buildStartTimeQuery(time.Time{}, time.Time{}.Add(time.Second)),
+				r.reader.buildStartTimeSearchQuery(time.Time{}, time.Time{}.Add(time.Second)),
 				r.reader.buildTagQuery("hello", "world"),
 			).Source()
 		require.NoError(t, err)
@@ -1940,7 +1940,7 @@ func TestSpanReader_buildFindTraceIDsQuery_errorTag(t *testing.T) {
 		start := time.Time{}
 		end := time.Time{}.Add(time.Second)
 		base := func() *esquery.BoolQuery {
-			return esquery.NewBoolQuery().Must(r.reader.buildStartTimeQuery(start, end))
+			return esquery.NewBoolQuery().Must(r.reader.buildStartTimeSearchQuery(start, end))
 		}
 		wantSource := func(q *esquery.BoolQuery) any {
 			src, err := q.Source()
@@ -2059,6 +2059,114 @@ func TestSpanReader_buildStartTimeQuery(t *testing.T) {
 
 		assert.EqualValues(t, expected, actual)
 	})
+}
+
+func TestSpanReader_buildStartTimeSearchQuery(t *testing.T) {
+	start := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	startMillis := model.TimeAsEpochMicroseconds(start) / 1000
+	tests := []struct {
+		name         string
+		startTimeMax time.Time
+		wantLt       uint64
+	}{
+		{
+			name:         "whole millisecond upper bound is excluded",
+			startTimeMax: start.Add(time.Second),
+			wantLt:       startMillis + 1000,
+		},
+		{
+			name:         "upper bound one nanosecond after a millisecond is rounded up",
+			startTimeMax: start.Add(time.Second + time.Nanosecond),
+			wantLt:       startMillis + 1001,
+		},
+		{
+			name:         "upper bound one microsecond after a millisecond is rounded up",
+			startTimeMax: start.Add(time.Second + time.Microsecond),
+			wantLt:       startMillis + 1001,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			withSpanReader(t, func(r *spanReaderTest) {
+				actual, err := r.reader.buildStartTimeSearchQuery(start, tc.startTimeMax).Source()
+				require.NoError(t, err)
+				assert.Equal(t, map[string]any{
+					"range": map[string]any{
+						"startTimeMillis": map[string]any{
+							"gte": startMillis,
+							"lt":  tc.wantLt,
+						},
+					},
+				}, actual)
+			})
+		})
+	}
+}
+
+func TestSpanReader_loadKeepsInclusiveUpperBound(t *testing.T) {
+	start := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	end := start.Add(time.Second + time.Nanosecond)
+	withSpanReader(t, func(r *spanReaderTest) {
+		actual, err := r.reader.buildStartTimeQuery(start, end).Source()
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"range": map[string]any{
+				"startTimeMillis": map[string]any{
+					"gte": model.TimeAsEpochMicroseconds(start) / 1000,
+					"lte": model.TimeAsEpochMicroseconds(end) / 1000,
+				},
+			},
+		}, actual)
+
+		paddedStart := start.Add(-r.reader.maxTraceDuration)
+		paddedEnd := end.Add(r.reader.maxTraceDuration)
+		wantLoadRange := map[string]any{
+			"gte": model.TimeAsEpochMicroseconds(paddedStart) / 1000,
+			"lte": model.TimeAsEpochMicroseconds(paddedEnd) / 1000,
+		}
+
+		search := r.reader.buildTraceSearch(traceTimeRanges{
+			traceID:    "1234567890abcdef",
+			timeRanges: []TimeRange{{Start: start, End: end}},
+		}, 10, nil)
+		loadQuery, err := search.Search.Query.Source()
+		require.NoError(t, err)
+		assert.Equal(t, wantLoadRange, startTimeMillisRange(t, loadQuery))
+
+		summaryQuery, err := r.reader.buildTraceSummariesByIDsQuery([]dbmodel.TraceID{"1234567890abcdef"}, start, end).Source()
+		require.NoError(t, err)
+		assert.Equal(t, wantLoadRange, startTimeMillisRange(t, summaryQuery))
+	})
+}
+
+func startTimeMillisRange(t *testing.T, query any) map[string]any {
+	t.Helper()
+	found := findRange(query, startTimeMillisField)
+	require.NotNil(t, found, "query has no startTimeMillis range")
+	return found
+}
+
+func findRange(node any, field string) map[string]any {
+	switch n := node.(type) {
+	case map[string]any:
+		if rng, ok := n[field].(map[string]any); ok {
+			return rng
+		}
+		for _, child := range n {
+			if found := findRange(child, field); found != nil {
+				return found
+			}
+		}
+	case []any:
+		for _, child := range n {
+			if found := findRange(child, field); found != nil {
+				return found
+			}
+		}
+	default:
+		return nil
+	}
+	return nil
 }
 
 func TestSpanReader_buildServiceNameQuery(t *testing.T) {

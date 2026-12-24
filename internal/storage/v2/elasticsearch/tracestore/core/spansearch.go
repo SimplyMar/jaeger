@@ -183,12 +183,13 @@ func (s *SpanReader) buildSpanSearchRequest(
 	fetch int,
 ) (esclient.SearchRequest, error) {
 	// The millisecond range prunes shards; the microsecond range is the bound itself, since the
-	// span's stored start time tells apart spans the millisecond field does not.
+	// span's stored start time tells apart spans the millisecond field does not. Both ranges
+	// are half-open, and each upper bound is rounded up to its unit (RFC 0027 §3.2, §3.6).
 	boolQuery := esquery.NewBoolQuery().Must(
-		s.buildStartTimeQuery(query.StartTimeMin, query.StartTimeMax),
+		s.buildStartTimeSearchQuery(query.StartTimeMin, query.StartTimeMax),
 		esquery.NewRangeQuery(startTimeField).
 			Gte(model.TimeAsEpochMicroseconds(query.StartTimeMin)).
-			Lte(model.TimeAsEpochMicroseconds(query.StartTimeMax)),
+			Lt(epochMicrosecondsCeil(query.StartTimeMax)),
 	)
 	if query.Filter != nil {
 		filterQuery, err := s.buildFilterQuery(query.Filter)

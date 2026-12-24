@@ -485,7 +485,7 @@ func (s *SpanReader) buildFindTraceIDsQuery(traceQuery dbmodel.TraceQueryParamet
 	}
 
 	// add startTime query
-	startTimeQuery := s.buildStartTimeQuery(traceQuery.StartTimeMin, traceQuery.StartTimeMax)
+	startTimeQuery := s.buildStartTimeSearchQuery(traceQuery.StartTimeMin, traceQuery.StartTimeMax)
 	boolQuery.Must(startTimeQuery)
 
 	// add process.serviceName query
@@ -541,13 +541,41 @@ func (*SpanReader) buildDurationQuery(durationMin time.Duration, durationMax tim
 	return query
 }
 
+// buildStartTimeQuery is the inclusive millisecond range used to load a matched
+// trace. The load keeps lte so that a span that starts on the widened upper bound
+// is still returned (RFC 0027 §3.4, entry 6.1.3).
 func (*SpanReader) buildStartTimeQuery(startTimeMin time.Time, startTimeMax time.Time) esquery.Query {
-	minStartTimeMicros := model.TimeAsEpochMicroseconds(startTimeMin)
-	maxStartTimeMicros := model.TimeAsEpochMicroseconds(startTimeMax)
 	// startTimeMillisField is date field in ES mapping.
 	// Using date field in range queries helps to skip search on unnecessary shards at Elasticsearch side.
 	// https://discuss.elastic.co/t/timeline-query-on-timestamped-indices/129328/2
-	return esquery.NewRangeQuery(startTimeMillisField).Gte(minStartTimeMicros / 1000).Lte(maxStartTimeMicros / 1000)
+	return esquery.NewRangeQuery(startTimeMillisField).Gte(epochMillis(startTimeMin)).Lte(epochMillis(startTimeMax))
+}
+
+// buildStartTimeSearchQuery is the half-open millisecond range of a search. The
+// upper bound is rounded up to a millisecond and compared with lt (RFC 0027
+// §3.2, §3.6, entry 6.1.1).
+func (*SpanReader) buildStartTimeSearchQuery(startTimeMin time.Time, startTimeMax time.Time) esquery.Query {
+	return esquery.NewRangeQuery(startTimeMillisField).Gte(epochMillis(startTimeMin)).Lt(epochMillisCeil(startTimeMax))
+}
+
+func epochMillis(t time.Time) uint64 {
+	return model.TimeAsEpochMicroseconds(t) / 1000
+}
+
+func epochMillisCeil(t time.Time) uint64 {
+	millis := epochMillis(t)
+	if t.Nanosecond()%1_000_000 != 0 {
+		return millis + 1
+	}
+	return millis
+}
+
+func epochMicrosecondsCeil(t time.Time) uint64 {
+	micros := model.TimeAsEpochMicroseconds(t)
+	if t.Nanosecond()%1000 != 0 {
+		return micros + 1
+	}
+	return micros
 }
 
 func (*SpanReader) buildServiceNameQuery(serviceName string) esquery.Query {

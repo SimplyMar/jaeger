@@ -877,7 +877,7 @@ func TestBuildFindTraceIDsQueryWithFilter(t *testing.T) {
 		got, err := query.Source()
 		require.NoError(t, err)
 		want, err := esquery.NewBoolQuery().Must(
-			r.reader.buildStartTimeQuery(start, end),
+			r.reader.buildStartTimeSearchQuery(start, end),
 			esquery.NewTermQuery(serviceNameField, "cart"),
 		).Source()
 		require.NoError(t, err)

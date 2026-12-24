@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/jaegertracing/jaeger-idl/model/v1"
 	expression "github.com/jaegertracing/jaeger-idl/query/expression/v1"
 	builder "github.com/jaegertracing/jaeger/internal/expression"
 	es "github.com/jaegertracing/jaeger/internal/storage/elasticsearch"
@@ -356,4 +357,57 @@ func TestSpanSearchRequestSnapshots(t *testing.T) {
 	for name, byVersion := range snapshots {
 		snapshottest.AssertByVersion(t, "testdata/"+name, byVersion)
 	}
+}
+
+func TestSpanReader_buildSpanSearchRequestTimeRange(t *testing.T) {
+	start := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	startMillis := model.TimeAsEpochMicroseconds(start) / 1000
+	startMicros := model.TimeAsEpochMicroseconds(start)
+	tests := []struct {
+		name         string
+		startTimeMax time.Time
+		wantMillisLt uint64
+		wantMicrosLt uint64
+	}{
+		{
+			name:         "whole microsecond upper bound is excluded",
+			startTimeMax: start.Add(time.Second),
+			wantMillisLt: startMillis + 1000,
+			wantMicrosLt: startMicros + 1_000_000,
+		},
+		{
+			name:         "upper bound one nanosecond after a microsecond is rounded up",
+			startTimeMax: start.Add(time.Second + time.Nanosecond),
+			wantMillisLt: startMillis + 1001,
+			wantMicrosLt: startMicros + 1_000_001,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			withSpanReader(t, func(r *spanReaderTest) {
+				query := spanSearchQuery()
+				query.StartTimeMin = start
+				query.StartTimeMax = tc.startTimeMax
+				req, err := r.reader.buildSpanSearchRequest(query, nil, nil, 3)
+				require.NoError(t, err)
+				actual, err := req.Query.Source()
+				require.NoError(t, err)
+				assert.Equal(t, map[string]any{
+					"gte": startMillis,
+					"lt":  tc.wantMillisLt,
+				}, startTimeMillisRange(t, actual))
+				assert.Equal(t, map[string]any{
+					"gte": startMicros,
+					"lt":  tc.wantMicrosLt,
+				}, startTimeMicrosRange(t, actual))
+			})
+		})
+	}
+}
+
+func startTimeMicrosRange(t *testing.T, query any) map[string]any {
+	t.Helper()
+	found := findRange(query, startTimeField)
+	require.NotNil(t, found, "query has no startTime range")
+	return found
 }
